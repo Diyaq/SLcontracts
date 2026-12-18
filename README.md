@@ -738,3 +738,6 @@ MIT
 
 <!-- handsoff-issue-481 -->
 - #481: Add tests for instructor earnings isolation across different token addresses
+
+<!-- handsoff-issue-482 -->
+- #482: Add tests for get_instructor_earnings after the full balance is withdrawn
