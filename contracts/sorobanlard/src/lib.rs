@@ -4891,7 +4891,12 @@ impl SorobanLardContract {
         );
     }
 
-    /// Get a refund request record by student and course ID
+    /// Get a refund request record by student and course ID.
+    ///
+    /// Returns `None` when no request exists for the pair (never requested,
+    /// or the request was never created). Otherwise returns the record with
+    /// `status` `Pending` (awaiting `process_refund`), `Approved`, or
+    /// `Rejected`. Read-only: it changes no state and does not require auth.
     pub fn get_refund_request(
         env: Env,
         student: Address,
