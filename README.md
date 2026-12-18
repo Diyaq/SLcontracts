@@ -741,3 +741,6 @@ MIT
 
 <!-- handsoff-issue-486 -->
 - #486: Add tests for duplicate request_refund calls for the same enrollment
+
+<!-- handsoff-issue-487 -->
+- #487: Add tests for process_refund rejecting requests outside their allowed state
