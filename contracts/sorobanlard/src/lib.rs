@@ -2907,13 +2907,17 @@ impl SorobanLardContract {
             panic!("course is not available for enrollment");
         }
 
+        // Risk flags are resolved per course at enrollment time, exactly as in
+        // enroll_internal(), so a batch charges the same surcharges as the
+        // equivalent sequence of single enroll() calls.
+        let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(env, student, &course.token);
         let (instructor_amount, platform_amount) = Self::deduct_fee(
             env,
             &course.token,
             course.price,
             Self::course_fee_override_bps(&course),
-            false,
-            false,
+            is_new_customer,
+            is_btc_eth,
         );
 
         let mut treasury: Address = env
