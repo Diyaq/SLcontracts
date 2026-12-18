@@ -741,3 +741,6 @@ MIT
 
 <!-- handsoff-issue-482 -->
 - #482: Add tests for get_instructor_earnings after the full balance is withdrawn
+
+<!-- handsoff-issue-488 -->
+- #488: Add tests for refund behavior when the instructor has already withdrawn earnings
