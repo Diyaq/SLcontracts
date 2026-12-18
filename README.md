@@ -732,3 +732,6 @@ MIT
 
 <!-- handsoff-issue-146 -->
 - #146: Add invariant tests for accounting and multi-sig safety
+
+<!-- handsoff-issue-480 -->
+- #480: Add tests for archiving a course without removing enrollment history records
