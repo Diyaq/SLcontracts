@@ -735,3 +735,6 @@ MIT
 
 <!-- handsoff-issue-484 -->
 - #484: Add tests for withdraw_earnings for exactly the instructor's credited balance
+
+<!-- handsoff-issue-485 -->
+- #485: Add tests for instructor earnings consistency after a partial refund
