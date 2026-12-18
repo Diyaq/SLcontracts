@@ -735,3 +735,6 @@ MIT
 
 <!-- handsoff-issue-480 -->
 - #480: Add tests for archiving a course without removing enrollment history records
+
+<!-- handsoff-issue-481 -->
+- #481: Add tests for instructor earnings isolation across different token addresses
