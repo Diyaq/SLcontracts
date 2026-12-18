@@ -738,3 +738,6 @@ MIT
 
 <!-- handsoff-issue-485 -->
 - #485: Add tests for instructor earnings consistency after a partial refund
+
+<!-- handsoff-issue-486 -->
+- #486: Add tests for duplicate request_refund calls for the same enrollment
