@@ -732,3 +732,15 @@ MIT
 
 <!-- handsoff-issue-146 -->
 - #146: Add invariant tests for accounting and multi-sig safety
+
+<!-- handsoff-issue-387 -->
+- #387: Add tests for get_course returning None for a never-registered course_id
+
+<!-- handsoff-issue-476 -->
+- #476: Add tests for set_max_certificates with a zero issuance limit
+
+<!-- handsoff-issue-478 -->
+- #478: Add tests for lowering max_certificates below the number already issued
+
+<!-- handsoff-issue-483 -->
+- #483: Add tests for withdraw_earnings rejecting zero and negative amounts
