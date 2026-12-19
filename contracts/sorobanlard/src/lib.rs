@@ -3472,6 +3472,16 @@ impl SorobanLardContract {
             panic!("cannot mark refunded enrollment as completed");
         }
 
+        // Reject mismatched or duplicate completions before any timing checks so
+        // they fail deterministically.
+        if enrollment.course_id != course_id {
+            panic!("enrollment course_id mismatch");
+        }
+
+        if enrollment.completed {
+            panic!("already marked as completed");
+        }
+
         let elapsed = env
             .ledger()
             .sequence()
@@ -3479,14 +3489,6 @@ impl SorobanLardContract {
             .unwrap_or(0);
         if elapsed < course.min_completion_ledgers {
             panic!("minimum enrollment duration has not elapsed");
-        }
-
-        if enrollment.course_id != course_id {
-            panic!("enrollment course_id mismatch");
-        }
-
-        if enrollment.completed {
-            panic!("already marked as completed");
         }
 
         // Check enrollment expiry — expired enrollments cannot be completed
