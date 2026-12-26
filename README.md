@@ -231,7 +231,10 @@ TTL extension.
 
 `CourseCertificates(course_id)` is an append-only index. Setting
 `max_certificates` to `Some(n)` caps issuance and the index at `n`; with
-`max_certificates = None`, there is no contract-level cap. The test
+`max_certificates = None`, there is no contract-level cap. Removing a cap by
+setting it back to `None` is allowed even after certificates have been issued;
+`certificates_issued` and the index are kept as they are, and later issuance is
+uncapped. The test
 `benchmark_bulk_revoke_course_certificates_100_items` measures CPU and memory
 cost for revoking 100 indexed certificates. Run it with:
 
@@ -733,6 +736,27 @@ MIT
 <!-- handsoff-issue-146 -->
 - #146: Add invariant tests for accounting and multi-sig safety
 
+<!-- handsoff-issue-387 -->
+- #387: Add tests for get_course returning None for a never-registered course_id
+
+<!-- handsoff-issue-476 -->
+- #476: Add tests for set_max_certificates with a zero issuance limit
+
+<!-- handsoff-issue-478 -->
+- #478: Add tests for lowering max_certificates below the number already issued
+
+<!-- handsoff-issue-480 -->
+- #480: Add tests for archiving a course without removing enrollment history records
+
+<!-- handsoff-issue-481 -->
+- #481: Add tests for instructor earnings isolation across different token addresses
+
+<!-- handsoff-issue-482 -->
+- #482: Add tests for get_instructor_earnings after the full balance is withdrawn
+
+<!-- handsoff-issue-483 -->
+- #483: Add tests for withdraw_earnings rejecting zero and negative amounts
+
 <!-- handsoff-issue-484 -->
 - #484: Add tests for withdraw_earnings for exactly the instructor's credited balance
 
@@ -744,3 +768,6 @@ MIT
 
 <!-- handsoff-issue-487 -->
 - #487: Add tests for process_refund rejecting requests outside their allowed state
+
+<!-- handsoff-issue-488 -->
+- #488: Add tests for refund behavior when the instructor has already withdrawn earnings

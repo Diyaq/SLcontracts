@@ -1433,9 +1433,9 @@ impl SorobanLardContract {
             .storage()
             .instance()
             .get(&DataKey2::HighValueCourseThreshold);
+        let approval_key = DataKey2::HighValueCourseApproval(course_id.clone());
         if let Some(threshold_val) = threshold {
             if course.price >= threshold_val {
-                let approval_key = DataKey2::HighValueCourseApproval(course_id.clone());
                 let prior_approver: Option<Address> = env.storage().instance().get(&approval_key);
                 match prior_approver {
                     None => {
@@ -1447,12 +1447,17 @@ impl SorobanLardContract {
                         panic!("high_value_course_approval: same admin cannot double-sign");
                     }
                     Some(_) => {
-                        // Different admin — proceed and clear the approval key
-                        env.storage().instance().remove(&approval_key);
+                        // Different admin — proceed to activation below
                     }
                 }
             }
         }
+
+        // Activation always consumes any recorded first approval. A threshold
+        // change while an approval is pending can make the course non-high-value;
+        // leaving the record behind would let a stale approver carry over to a
+        // later high-value approval of the same course ID.
+        env.storage().instance().remove(&approval_key);
 
         course.status = CourseStatus::Active;
         course.last_updated_ledger = env.ledger().sequence();
@@ -1481,17 +1486,17 @@ impl SorobanLardContract {
         );
     }
 
-    /// Admin or approved approver rejects a Pending course, transitioning it to Rejected status.
-    ///
-    /// # Arguments
-    /// - `caller`    — must be admin or an approved approver
-    /// - `course_id` — the course to reject
-    /// - `reason`    — rejection reason (e.g., "CONTENT_POLICY_VIOLATION", "DUPLICATE_COURSE")
     /// Sets the price threshold above which a course requires two different admins
     /// to approve (co-signature). Issue #167.
     pub fn set_high_value_course_threshold(env: Env, admin: Address, threshold: i128) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "set_high_value_course_threshold");
+
+        // A negative threshold would make every course (price >= 0) high-value.
+        if threshold < 0 {
+            panic!("threshold cannot be negative");
+        }
+
         env.storage()
             .instance()
             .set(&DataKey2::HighValueCourseThreshold, &threshold);
@@ -1504,6 +1509,12 @@ impl SorobanLardContract {
             .get(&DataKey2::HighValueCourseThreshold)
     }
 
+    /// Admin or approved approver rejects a Pending course, transitioning it to Rejected status.
+    ///
+    /// # Arguments
+    /// - `caller`    — must be admin or an approved approver
+    /// - `course_id` — the course to reject
+    /// - `reason`    — rejection reason (e.g., "CONTENT_POLICY_VIOLATION", "DUPLICATE_COURSE")
     pub fn reject_course(env: Env, caller: Address, course_id: String, reason: String) {
         caller.require_auth();
         Self::require_admin_or_approver(&env, &caller, "reject_course");
@@ -1631,13 +1642,33 @@ impl SorobanLardContract {
     /// admin must co-approve in the same invocation. The course record is
     /// updated in place: enrollment history, earnings already credited to the
     /// previous instructor, and all other course state are left untouched.
+    /// Certificates already issued for the course are not modified: each keeps
+    /// the instructor recorded at issuance (`Certificate::instructor`), so
+    /// attribution stays with the instructor who taught the completed work.
     /// The course is neither archived nor re-registered.
+    ///
+    /// Instructor indexes are updated as part of the transfer:
+    /// - the previous instructor's `InstructorCourseCount` is decremented, and
+    ///   `InstructorPendingCourseCount` is decremented too if the course is Pending;
+    /// - the new instructor's counts are incremented under the same limits that
+    ///   `register_course` enforces;
+    /// - the course id is appended to the new instructor's `InstructorCourseList`.
+    ///   The previous instructor's list is append-only and keeps the course.
+    ///
+    /// The new instructor is not added to the global instructor registry by
+    /// this call; they are listed on their first course registration.
     ///
     /// # Arguments
     /// - `instructor`     — current course instructor (must sign)
     /// - `admin`          — platform admin (must sign; co-approval)
     /// - `course_id`      — the course to transfer
     /// - `new_instructor` — address that will become the course instructor
+    ///
+    /// # Events
+    /// Emits `("course_transferred", course_id)` with the data tuple
+    /// `(course_id, previous_instructor, new_instructor, admin, ledger_sequence)`.
+    /// `previous_instructor` is the owner before the call and `new_instructor`
+    /// is the owner after it.
     pub fn transfer_course(
         env: Env,
         instructor: Address,
@@ -1888,8 +1919,6 @@ impl SorobanLardContract {
                                 .instance()
                                 .set(&DataKey::TotalActiveEnrollments, &(total_active - 1));
                         }
-
-                        Self::promote_from_waitlist(&env, &course_id);
                     }
                 }
             }
@@ -1932,6 +1961,11 @@ impl SorobanLardContract {
     /// Instructor or admin updates course details (e.g. price, capacity).
     /// Increments the course version so prior student enrollments remain bound to
     /// their original enrollment terms.
+    ///
+    /// A price change applies only to enrollments created after the update. Existing
+    /// enrollments keep their recorded `amount_paid`, `platform_amount`,
+    /// `instructor_amount` and `course_version`, and refunds are computed from
+    /// `amount_paid`, so they are unaffected by the new price.
     pub fn update_course(
         env: Env,
         caller: Address,
@@ -2047,9 +2081,11 @@ impl SorobanLardContract {
 
     /// Instructor configures an optional enrollment expiry for a course.
     ///
-    /// After `expiry_ledgers` ledger sequences from the moment a student
-    /// enrolls, that enrollment is considered expired and cannot be marked
-    /// as completed. Set to `None` to remove the expiry.
+    /// An enrollment is expired once the current ledger sequence reaches
+    /// `enrolled_at_ledger + expiry_ledgers` (inclusive: the ledger at exactly
+    /// that sequence is already expired). An expired enrollment cannot be
+    /// marked as completed and `has_completed` returns `Some(false)` for it.
+    /// Set to `None` to remove the expiry.
     ///
     /// # Arguments
     /// - `caller`         — must be the course instructor or admin
@@ -2095,6 +2131,11 @@ impl SorobanLardContract {
     /// Instructor or admin sets or clears the course expiry ledger.
     /// If set to a past ledger sequence, the course will be treated as expired
     /// and new enrollments will be rejected via validate_enrollment() and re_enroll().
+    ///
+    /// Boundary: the course is expired when `ledger >= expires_at_ledger`, so the
+    /// expiry ledger itself already rejects new enrollments and re-enrollments.
+    /// Ledger `expires_at_ledger - 1` is still open. Passing `None` clears the expiry.
+    /// This call writes only the course's expiry field; it does not modify existing enrollments.
     ///
     /// # Arguments
     /// - `caller`              — must be the course instructor or admin
@@ -2245,6 +2286,10 @@ impl SorobanLardContract {
             panic!("cannot update content hash of an archived course");
         }
 
+        if content_hash.to_array().iter().all(|&b| b == 0) {
+            panic!("content_hash cannot be all zero bytes");
+        }
+
         course.content_hash = content_hash.clone();
         course.last_updated_ledger = env.ledger().sequence();
         env.storage()
@@ -2266,6 +2311,11 @@ impl SorobanLardContract {
     ///
     /// Only the course instructor or the platform admin may call this.
     /// The course must not be Archived.
+    ///
+    /// Passing `None` removes a previously set cap, even after the course has
+    /// already issued certificates. `certificates_issued` and the
+    /// `CourseCertificates` index are left unchanged, and later issuance is
+    /// uncapped until a new limit is set.
     ///
     /// # Arguments
     /// - `caller`       — instructor or admin address (must sign)
@@ -2352,14 +2402,36 @@ impl SorobanLardContract {
     /// Enroll a student in multiple courses atomically.
     /// The entire batch succeeds or the entire batch fails — no partial state.
     ///
+    /// Duplicate course IDs are detected before any course is validated or any
+    /// state is written, so a request that repeats a course ID (adjacent or
+    /// not) fails with `"duplicate course in batch"` and leaves enrollments,
+    /// balances and enrollment counts untouched.
+    ///
     /// # Arguments
     /// - `student`    — student's Stellar address (must sign)
     /// - `course_ids` — list of course IDs to enroll in
+    ///
+    /// Validation runs for every course before any state is written, so a
+    /// panic in any course leaves no enrollments, counters or events behind.
+    /// Other students' enrollments and every other balance are untouched.
     ///
     /// # Panics
     /// - If `course_ids` is empty
     /// - If `course_ids` contains duplicates
     /// - If `course_ids.len()` exceeds `MAX_BATCH_SIZE`
+    /// - If the platform is paused
+    /// - If any course does not exist, is not `Active`, or is not yet open
+    ///   for enrollment (same ledger as registration, before
+    ///   `enrollment_start_ledger`, or at/after `expires_at_ledger`)
+    /// - If the student is blocked, is an admin, is the contract itself, or
+    ///   is the course's instructor
+    /// - If the course's instructor is frozen or its instructor reference
+    ///   does not match the course
+    /// - If the student is already enrolled in the course
+    /// - If the course has reached `max_capacity`
+    /// - If the course token is not approved or does not use 7 decimals
+    /// - If any prerequisite course lacks a valid, non-revoked certificate
+    /// - If the batch would push total active enrollments past the platform cap
     /// - If any course fails validation
     pub fn batch_enroll(env: Env, student: Address, course_ids: Vec<String>) {
         student.require_auth();
@@ -2385,6 +2457,26 @@ impl SorobanLardContract {
                 panic!("duplicate course in batch");
             }
             seen.set(id, true);
+        }
+
+        // The platform-wide cap counts every active enrollment, and
+        // TotalActiveEnrollments is only bumped during the enroll pass below.
+        // Per-course validation therefore sees the same headroom for every
+        // course, so the whole batch must fit under the cap up front or the
+        // batch could overshoot it.
+        if let Some(platform_cap) = env
+            .storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::PlatformEnrollmentCap)
+        {
+            let total_active: u32 = env
+                .storage()
+                .instance()
+                .get(&DataKey::TotalActiveEnrollments)
+                .unwrap_or(0);
+            if total_active.saturating_add(course_ids.len()) > platform_cap {
+                panic!("platform has reached maximum total enrollment capacity");
+            }
         }
 
         // Validate every course before any mutation. Each validated Course
@@ -2543,7 +2635,15 @@ impl SorobanLardContract {
             }
         }
 
-        // Check platform-wide enrollment cap
+        Self::check_platform_enrollment_cap(env);
+
+        course
+    }
+
+    /// Reject a new active enrollment when the platform-wide cap is reached.
+    /// Shared by `validate_enrollment()` (first enrollments) and `re_enroll()`,
+    /// since both increment `TotalActiveEnrollments`.
+    fn check_platform_enrollment_cap(env: &Env) {
         if let Some(platform_cap) = env
             .storage()
             .instance()
@@ -2558,8 +2658,6 @@ impl SorobanLardContract {
                 panic!("platform has reached maximum total enrollment capacity");
             }
         }
-
-        course
     }
 
     fn enroll_internal(env: &Env, student: &Address, course_id: &String) {
@@ -2892,13 +2990,17 @@ impl SorobanLardContract {
             panic!("course is not available for enrollment");
         }
 
+        // Risk flags are resolved per course at enrollment time, exactly as in
+        // enroll_internal(), so a batch charges the same surcharges as the
+        // equivalent sequence of single enroll() calls.
+        let (is_new_customer, is_btc_eth) = Self::resolve_risk_flags(env, student, &course.token);
         let (instructor_amount, platform_amount) = Self::deduct_fee(
             env,
             &course.token,
             course.price,
             Self::course_fee_override_bps(&course),
-            false,
-            false,
+            is_new_customer,
+            is_btc_eth,
         );
 
         let mut treasury: Address = env
@@ -3113,6 +3215,8 @@ impl SorobanLardContract {
                 panic!("course has reached maximum enrollment capacity");
             }
         }
+
+        Self::check_platform_enrollment_cap(&env);
 
         if let Some(expiry) = course.expires_at_ledger {
             if env.ledger().sequence() >= expiry {
@@ -3388,6 +3492,16 @@ impl SorobanLardContract {
             panic!("cannot mark refunded enrollment as completed");
         }
 
+        // Reject mismatched or duplicate completions before any timing checks so
+        // they fail deterministically.
+        if enrollment.course_id != course_id {
+            panic!("enrollment course_id mismatch");
+        }
+
+        if enrollment.completed {
+            panic!("already marked as completed");
+        }
+
         let elapsed = env
             .ledger()
             .sequence()
@@ -3395,14 +3509,6 @@ impl SorobanLardContract {
             .unwrap_or(0);
         if elapsed < course.min_completion_ledgers {
             panic!("minimum enrollment duration has not elapsed");
-        }
-
-        if enrollment.course_id != course_id {
-            panic!("enrollment course_id mismatch");
-        }
-
-        if enrollment.completed {
-            panic!("already marked as completed");
         }
 
         // Check enrollment expiry — expired enrollments cannot be completed
@@ -3815,9 +3921,12 @@ impl SorobanLardContract {
     /// Student challenges a pending certificate revocation.
     ///
     /// During the configured challenge period (measured in ledger sequences),
-    /// the certificate holder may dispute a pending revocation. If the challenge
-    /// is submitted before the revocation deadline, the pending revocation is
-    /// cancelled and the certificate is restored to a valid state.
+    /// the certificate holder may dispute a pending revocation. The window is
+    /// half-open: the deadline is `revocation_ledger + challenge_period`, and a
+    /// challenge is accepted only while the current ledger sequence is strictly
+    /// less than that deadline. A challenge submitted at or after the deadline
+    /// panics. If the challenge is accepted, the pending revocation is cancelled
+    /// and the certificate is restored to a valid state.
     ///
     /// # Arguments
     /// - `student`        — must be the certificate holder
@@ -4089,6 +4198,13 @@ impl SorobanLardContract {
     /// Emits `treasury_updated` immediately so the pending change is
     /// auditable in real time, even though it only takes effect 100
     /// ledgers later (see `TreasuryUpdate`).
+    ///
+    /// Requires both `admin1` and `admin2` to authorize, and they must be
+    /// the registered Admin and SecondaryAdmin in either order. Rejects the
+    /// contract address, the admin, the secondary admin, and the current
+    /// treasury as `new_treasury`. Only `PendingTreasury` is written; the
+    /// active `Treasury` and all other state are left unchanged until the
+    /// effective ledger is reached.
     pub fn update_treasury(env: Env, admin1: Address, admin2: Address, new_treasury: Address) {
         admin1.require_auth();
         admin2.require_auth();
@@ -4279,17 +4395,29 @@ impl SorobanLardContract {
     }
 
     /// Returns whether a token is classified as BTC/ETH-denominated.
+    /// Returns `false` for tokens never classified via `set_token_btc_eth`,
+    /// and for tokens removed from the whitelist (`remove_approved_token`
+    /// clears the classification along with the approval).
     pub fn is_btc_eth_token(env: Env, token: Address) -> bool {
         Self::is_btc_eth_token_internal(&env, &token)
     }
 
     /// Returns the number of enrollments a student has ever created on the
     /// platform. Zero means their next enrollment is as a new customer.
+    ///
+    /// The counter is monotonic: it increases by one on each `enroll` and
+    /// `re_enroll`, and is never decremented, including on refund or course
+    /// archival. A refunded student therefore does not become a new customer
+    /// again.
     pub fn get_student_enrollment_count(env: Env, student: Address) -> u32 {
         Self::get_student_enrollment_count_internal(&env, &student)
     }
 
     /// Admin removes a token contract address from the enrollment whitelist.
+    ///
+    /// Removal is not retroactive: it only blocks new enrollments that pay in
+    /// this token. Existing enrollments, course records, and balances are left
+    /// untouched. Also clears the token's BTC/ETH classification.
     pub fn remove_approved_token(env: Env, admin: Address, token: Address) {
         admin.require_auth();
         Self::require_admin(&env, &admin, "remove_approved_token");
@@ -4786,6 +4914,14 @@ impl SorobanLardContract {
                 .get::<DataKey, Enrollment>(&enrollment_key)
                 .unwrap_or_else(|| panic!("enrollment not found"));
 
+            // A refund request can stay Pending while the student completes the
+            // course. mark_completed() has already decremented the active counters
+            // for such an enrollment, so refunding it here would decrement them a
+            // second time and pay out for a completed enrollment.
+            if enrollment.completed {
+                panic!("cannot refund completed enrollment");
+            }
+
             // Use the split actually applied at enroll()/re_enroll() time
             // (persisted on the enrollment record) rather than recomputing
             // it from course.platform_fee_percent, which is never consulted
@@ -4870,7 +5006,12 @@ impl SorobanLardContract {
         );
     }
 
-    /// Get a refund request record by student and course ID
+    /// Get a refund request record by student and course ID.
+    ///
+    /// Returns `None` when no request exists for the pair (never requested,
+    /// or the request was never created). Otherwise returns the record with
+    /// `status` `Pending` (awaiting `process_refund`), `Approved`, or
+    /// `Rejected`. Read-only: it changes no state and does not require auth.
     pub fn get_refund_request(
         env: Env,
         student: Address,
@@ -5297,6 +5438,12 @@ impl SorobanLardContract {
     /// Returns `None` if:
     /// - The student has never enrolled in this course
     /// - The enrollment record has exceeded its TTL and been garbage collected
+    ///
+    /// Archiving a course does not remove enrollment records that are still
+    /// stored under `Enrollment`, so they remain readable after `archive_course()`.
+    /// The course lookup falls back to the archived record, so the same
+    /// authorization rules apply. Enrollments refunded during archival were moved
+    /// to `EnrollmentHistory` and return `None` here; use `get_enrollment_history()`.
     ///
     /// To check only existence without retrieving data, use `is_enrolled()`.
     pub fn get_enrollment(
@@ -6599,8 +6746,9 @@ impl SorobanLardContract {
     // ----------------------------------------------------------
 
     /// Student joins the waitlist for a course that has reached capacity.
-    /// When a spot opens up (via refund or enrollment expiry), the first
-    /// waitlisted student will be automatically promoted to enrolled status.
+    /// Waitlisted students are not promoted automatically: `archive_course`
+    /// refunds do not enroll anyone (the course is `Paused` at that point),
+    /// and no other path promotes the waitlist yet.
     ///
     /// # Arguments
     /// - `student`   — student's address (must sign)
@@ -6737,6 +6885,25 @@ impl SorobanLardContract {
 
         if let Some(mut list) = waitlist {
             if list.len() > 0 {
+                // Respect the platform-wide enrollment cap. The refund that
+                // triggered this call has already released its slot, so if the
+                // platform is still full the student stays queued rather than
+                // reverting the whole refund.
+                if let Some(platform_cap) = env
+                    .storage()
+                    .instance()
+                    .get::<DataKey, u32>(&DataKey::PlatformEnrollmentCap)
+                {
+                    let total_active: u32 = env
+                        .storage()
+                        .instance()
+                        .get(&DataKey::TotalActiveEnrollments)
+                        .unwrap_or(0);
+                    if total_active >= platform_cap {
+                        return;
+                    }
+                }
+
                 let next_student = list.get(0).unwrap();
 
                 // Remove from waitlist
