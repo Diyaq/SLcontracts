@@ -757,5 +757,17 @@ MIT
 <!-- handsoff-issue-483 -->
 - #483: Add tests for withdraw_earnings rejecting zero and negative amounts
 
+<!-- handsoff-issue-484 -->
+- #484: Add tests for withdraw_earnings for exactly the instructor's credited balance
+
+<!-- handsoff-issue-485 -->
+- #485: Add tests for instructor earnings consistency after a partial refund
+
+<!-- handsoff-issue-486 -->
+- #486: Add tests for duplicate request_refund calls for the same enrollment
+
+<!-- handsoff-issue-487 -->
+- #487: Add tests for process_refund rejecting requests outside their allowed state
+
 <!-- handsoff-issue-488 -->
 - #488: Add tests for refund behavior when the instructor has already withdrawn earnings
