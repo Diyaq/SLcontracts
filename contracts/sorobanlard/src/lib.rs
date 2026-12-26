@@ -1919,8 +1919,6 @@ impl SorobanLardContract {
                                 .instance()
                                 .set(&DataKey::TotalActiveEnrollments, &(total_active - 1));
                         }
-
-                        Self::promote_from_waitlist(&env, &course_id);
                     }
                 }
             }
@@ -6748,8 +6746,9 @@ impl SorobanLardContract {
     // ----------------------------------------------------------
 
     /// Student joins the waitlist for a course that has reached capacity.
-    /// When a spot opens up (via refund or enrollment expiry), the first
-    /// waitlisted student will be automatically promoted to enrolled status.
+    /// Waitlisted students are not promoted automatically: `archive_course`
+    /// refunds do not enroll anyone (the course is `Paused` at that point),
+    /// and no other path promotes the waitlist yet.
     ///
     /// # Arguments
     /// - `student`   — student's address (must sign)

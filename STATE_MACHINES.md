@@ -124,7 +124,7 @@ current ledger.
 |---|------|----|----------|--------|---------------------------|--------------|
 | E1 | None | Active | `enroll` → `enroll_internal` | Student (signs) | Platform not paused; student not blocked, not admin, not the contract, not the instructor; instructor not frozen; course `Active`; past registration ledger and `enrollment_start_ledger`; **no existing enrollment**; under `max_capacity`, course expiry and platform cap; token approved with 7 decimals; prerequisites certified and not revoked. | Full price student → contract (balance-delta checked); platform share contract → treasury; instructor share credited to `InstructorEarnings`; `total_enrollments`, `active_enrollments`, `total_earned`, `TotalActiveEnrollments`, `InstructorStats.total_students`, student enrollment count incremented. |
 | E2 | None | Active | `batch_enroll` → `enroll_internal_validated` | Student (signs) | Same as E1, checked up front for every course in the batch. No duplicates allowed within a batch. | Same as E1, per course. |
-| E3 | None | Active | `promote_from_waitlist` → `enroll_internal` | Internal (runs after each `archive_course` refund) | Same as E1 for the waitlisted student. Because `archive_course` requires the course to be `Paused`, this check always fails (see [note 7](#notes-and-known-gaps)). | Same as E1. |
+| E3 | — | — | *(removed)* `promote_from_waitlist` no longer runs. It used to call `enroll_internal` during `archive_course` refunds, where the `Paused` course always failed validation and reverted the archive (see [note 7](#notes-and-known-gaps)). Waitlisted students are not enrolled automatically. | — | — | — |
 | E4 | Active | Completed | `mark_completed` | Admin, plus student co-signature unless a non-empty `evidence_hash` is given | Student not blocked; course exists and is not `Archived`; not refunded; not already completed; `min_completion_ledgers` have passed; **not expired**. | `completed = true`, `completed_at_ledger` set; `active_enrollments`, `TotalActiveEnrollments` decremented; `InstructorStats.total_completions` incremented. |
 | E5 | Completed | CertificateIssued | `issue_certificate` | Admin | Student not blocked; enrollment exists, completed, not refunded, `certificate_issued == false`; certificate ID unused; under `max_certificates`. | `Certificate` stored; `certificate_issued = true`, `certificate_id` set; `course.certificates_issued`, `InstructorStats.total_certificates` incremented; ID appended to `CourseCertificates(course_id)`. |
 | E6 | Active / Expired | *(RefundRequest Pending)* | `request_refund` | Student (signs) | Student not blocked; enrollment exists and is **not completed**; `ledger - enrolled_at_ledger <= RefundWindow`; no `RefundRequest(student, course_id)` already exists (any status). | Creates `RefundRequest { status: Pending }`. Enrollment unchanged. |
@@ -184,8 +184,10 @@ rather than changed. Each is a candidate follow-up issue.
    it to `DataKey::Course(id)`. Afterwards the ID shows up again as an
    `Archived` record under the live key, and `register_course` with that ID
    fails with `"course already registered"` even after the cooldown.
-7. **A non-empty waitlist makes `archive_course` refunds revert.** Each
-   refund calls `promote_from_waitlist`, which calls `enroll_internal` on a
-   course that must be `Paused`. `validate_enrollment` then panics with
-   `"course is not available for enrollment"`, which reverts the whole
-   archive call.
+7. **Waitlist promotion is not implemented.** A non-empty waitlist no longer
+   makes `archive_course` refunds revert: the `promote_from_waitlist` call
+   was removed because it ran `enroll_internal` on a `Paused` course, which
+   always failed validation. Separately, refunds never decrement
+   `total_enrollments`, so a refund does not free `max_capacity` even on an
+   `Active` course. Freeing capacity and promoting the waitlist needs a
+   design decision before it can be reintroduced.
