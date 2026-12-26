@@ -2916,6 +2916,78 @@ fn test_instructor_total_earnings_across_courses() {
 }
 
 #[test]
+fn test_instructor_total_earnings_unknown_instructor_is_zero() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let stranger = Address::generate(&env);
+    assert_eq!(client.get_instructor_total_earnings(&stranger), 0);
+}
+
+#[test]
+fn test_instructor_total_earnings_lifecycle_and_isolation() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let other_instructor = Address::generate(&env);
+    let student_a = Address::generate(&env);
+    let student_b = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student_a, &1_000_000_000);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student_b, &1_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-LIFE-1",
+        400_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &other_instructor,
+        "COURSE-LIFE-2",
+        600_000_000,
+    );
+
+    // Before any enrollment both totals are zero.
+    assert_eq!(client.get_instructor_total_earnings(&instructor), 0);
+    assert_eq!(client.get_instructor_total_earnings(&other_instructor), 0);
+
+    // Enrollment credits only the course's instructor.
+    client.enroll(&student_a, &String::from_str(&env, "COURSE-LIFE-1"));
+    let share_one: i128 = 400_000_000 - 400_000_000 * 20 / 100;
+    assert_eq!(client.get_instructor_total_earnings(&instructor), share_one);
+    assert_eq!(client.get_instructor_total_earnings(&other_instructor), 0);
+
+    client.enroll(&student_b, &String::from_str(&env, "COURSE-LIFE-2"));
+    let share_two: i128 = 600_000_000 - 600_000_000 * 20 / 100;
+    assert_eq!(client.get_instructor_total_earnings(&instructor), share_one);
+    assert_eq!(
+        client.get_instructor_total_earnings(&other_instructor),
+        share_two
+    );
+
+    // Withdrawal leaves the accumulated total untouched while the per-token
+    // balance drops to zero; the other instructor is unaffected.
+    client.withdraw_earnings(&instructor, &token_id, &0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), 0);
+    assert_eq!(client.get_instructor_total_earnings(&instructor), share_one);
+    assert_eq!(
+        client.get_instructor_total_earnings(&other_instructor),
+        share_two
+    );
+    assert_eq!(
+        client.get_instructor_earnings(&other_instructor, &token_id),
+        share_two
+    );
+}
+
+#[test]
 fn test_mark_completed_no_evidence_requires_student_auth() {
     let (env, contract_id, token_id, admin, sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
@@ -4293,6 +4365,60 @@ fn test_batch_enroll_large_unique_batch_succeeds() {
 }
 
 #[test]
+fn test_batch_enroll_max_batch_size_boundary_charges_exactly_and_over_limit_changes_nothing() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token = token::Client::new(&env, &token_id);
+
+    let student = Address::generate(&env);
+    let bystander = Address::generate(&env);
+    let price: i128 = 100_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+    token::StellarAssetClient::new(&env, &token_id).mint(&bystander, &1_000);
+
+    client.update_max_courses_limit(&admin, &100u32);
+
+    let max = SorobanLardContract::MAX_BATCH_SIZE;
+    let mut course_ids = soroban_sdk::Vec::new(&env);
+    for i in 0..=max {
+        let course_id = format!("COURSE-BATCH-BOUNDARY-{}", i);
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            &course_id,
+            price,
+        );
+        course_ids.push_back(String::from_str(&env, &course_id));
+    }
+
+    // One over the limit: rejected, nothing enrolled, no funds moved.
+    let balance_before = token.balance(&student);
+    assert!(client.try_batch_enroll(&student, &course_ids).is_err());
+    assert_eq!(token.balance(&student), balance_before);
+    for i in 0..=max {
+        let id = String::from_str(&env, &format!("COURSE-BATCH-BOUNDARY-{}", i));
+        assert!(!client.is_enrolled(&student, &id));
+    }
+
+    // Exactly MAX_BATCH_SIZE: succeeds and charges exactly max * price.
+    course_ids.pop_back();
+    assert_eq!(course_ids.len(), max);
+    client.batch_enroll(&student, &course_ids);
+    assert_eq!(token.balance(&student), balance_before - price * max as i128);
+    for i in 0..max {
+        let id = String::from_str(&env, &format!("COURSE-BATCH-BOUNDARY-{}", i));
+        assert!(client.is_enrolled(&student, &id));
+    }
+    // The course past the limit and unrelated accounts are untouched.
+    let extra = String::from_str(&env, &format!("COURSE-BATCH-BOUNDARY-{}", max));
+    assert!(!client.is_enrolled(&student, &extra));
+    assert_eq!(token.balance(&bystander), 1_000);
+}
+
+#[test]
 #[should_panic(expected = "duplicate course in batch")]
 fn test_batch_enroll_rejects_duplicate_in_large_batch() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -4637,7 +4763,7 @@ fn test_multiple_enrollments_aggregate_earnings() {
 }
 
 #[test]
-#[should_panic(expected = "insufficient earnings balance")]
+#[should_panic]
 fn test_unauthorized_instructor_withdraw_fails() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
     let client = SorobanLardContractClient::new(&env, &contract_id);
@@ -4656,6 +4782,10 @@ fn test_unauthorized_instructor_withdraw_fails() {
     );
     client.enroll(&student, &String::from_str(&env, "COURSE-EARN-AUTH"));
 
+    // `setup()` mocks all auths, which would let an impostor pass
+    // `require_auth()` and fail only on the balance check. Clear the mocks so
+    // this exercises the authorization check itself.
+    env.mock_auths(&[]);
     let impostor = Address::generate(&env);
     client.withdraw_earnings(&impostor, &token_id, &100);
 }
@@ -6706,6 +6836,151 @@ fn test_re_enroll_multiple_times_accumulates_history() {
 }
 
 #[test]
+#[should_panic(expected = "student is blocked")]
+fn test_re_enroll_blocked_student_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &10_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REENROLL-007",
+        200_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-REENROLL-007");
+
+    client.enroll(&student, &course_id);
+    client.mark_completed(&admin, &student, &course_id, &None);
+    client.block_student(&admin, &student);
+    client.re_enroll(&student, &course_id);
+}
+
+#[test]
+#[should_panic(expected = "course has reached maximum enrollment capacity")]
+fn test_re_enroll_at_capacity_rejected() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let course_id = String::from_str(&env, "COURSE-REENROLL-008");
+    client.register_course(
+        &instructor,
+        &course_id,
+        &100_000_000,
+        &token_id,
+        &0u32,
+        &Some(1u32),
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &soroban_sdk::Vec::new(&env),
+    );
+    client.approve_course(&admin, &course_id);
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 1;
+    });
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &1_000_000_000);
+
+    client.enroll(&student, &course_id);
+    client.mark_completed(&admin, &student, &course_id, &None);
+
+    // total_enrollments (1) already equals max_capacity (1)
+    client.re_enroll(&student, &course_id);
+}
+
+#[test]
+fn test_re_enroll_leaves_unrelated_records_and_balances_unchanged() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    let other = Address::generate(&env);
+    let token_admin = token::StellarAssetClient::new(&env, &token_id);
+    token_admin.mint(&student, &10_000_000_000);
+    token_admin.mint(&other, &10_000_000_000);
+
+    let price: i128 = 200_000_000;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REENROLL-009",
+        price,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-REENROLL-010",
+        price,
+    );
+    let course_a = String::from_str(&env, "COURSE-REENROLL-009");
+    let course_b = String::from_str(&env, "COURSE-REENROLL-010");
+
+    client.enroll(&student, &course_a);
+    client.enroll(&student, &course_b);
+    client.enroll(&other, &course_a);
+    client.mark_completed(&admin, &student, &course_a, &None);
+
+    let tok = token::Client::new(&env, &token_id);
+    let other_balance = tok.balance(&other);
+    let student_balance = tok.balance(&student);
+    let other_enrollment = client.get_enrollment(&other, &other, &course_a).unwrap();
+    let course_b_enrollment = client
+        .get_enrollment(&student, &student, &course_b)
+        .unwrap();
+    let course_b_before = client.get_course(&course_b).unwrap();
+
+    client.re_enroll(&student, &course_a);
+
+    // Only the re-enrolling student is charged, and exactly the course price
+    assert_eq!(tok.balance(&student), student_balance - price);
+    assert_eq!(tok.balance(&other), other_balance);
+
+    // Other student's enrollment and the student's other-course enrollment are untouched
+    assert_eq!(
+        client.get_enrollment(&other, &other, &course_a).unwrap(),
+        other_enrollment
+    );
+    assert_eq!(
+        client
+            .get_enrollment(&student, &student, &course_b)
+            .unwrap(),
+        course_b_enrollment
+    );
+    assert_eq!(client.get_course(&course_b).unwrap(), course_b_before);
+
+    // History is only recorded for the re-enrolled (student, course) pair
+    assert_eq!(
+        client
+            .get_enrollment_history(&student, &student, &course_a)
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .get_enrollment_history(&student, &student, &course_b)
+            .len(),
+        0
+    );
+    assert_eq!(
+        client
+            .get_enrollment_history(&other, &other, &course_a)
+            .len(),
+        0
+    );
+}
+
+#[test]
 #[should_panic(expected = "unauthorized")]
 fn test_get_enrollment_history_unauthorized_access() {
     let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
@@ -7723,6 +7998,245 @@ fn test_enrollment_expiry_none_allows_completion_at_any_time() {
     );
 
     assert_eq!(client.has_completed(&student, &course_id), Some(true));
+}
+
+// --- Issue: Clearing enrollment expiry restores the non-expiring state ---
+
+#[test]
+fn test_clear_enrollment_expiry_restores_non_expiring_state() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CLEAR-EXP-001",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CLEAR-EXP-001");
+
+    // Set an expiry, then clear it
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
+    assert_eq!(
+        client
+            .get_course(&course_id)
+            .unwrap()
+            .enrollment_expiry_ledgers,
+        Some(100u32)
+    );
+    client.set_enrollment_expiry(&instructor, &course_id, &None);
+    assert_eq!(
+        client
+            .get_course(&course_id)
+            .unwrap()
+            .enrollment_expiry_ledgers,
+        None
+    );
+
+    // Enrollment made after clearing never expires
+    client.enroll(&student, &course_id);
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 1_000_000;
+    });
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(String::from_str(&env, "evidence")),
+    );
+    assert_eq!(client.has_completed(&student, &course_id), Some(true));
+}
+
+#[test]
+fn test_clear_enrollment_expiry_applies_to_existing_enrollment() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CLEAR-EXP-002",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CLEAR-EXP-002");
+
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
+    client.enroll(&student, &course_id);
+
+    // Past the window, but expiry is cleared before completion
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 200;
+    });
+    client.set_enrollment_expiry(&instructor, &course_id, &None);
+
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_id,
+        &Some(String::from_str(&env, "evidence")),
+    );
+    assert_eq!(client.has_completed(&student, &course_id), Some(true));
+}
+
+#[test]
+#[should_panic(expected = "enrollment has expired")]
+fn test_set_enrollment_expiry_again_after_clear_reapplies_expiry() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CLEAR-EXP-003",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CLEAR-EXP-003");
+
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
+    client.set_enrollment_expiry(&instructor, &course_id, &None);
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(50u32));
+    client.enroll(&student, &course_id);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 50;
+    });
+
+    // Boundary: sequence == enrolled_at + expiry is expired
+    client.mark_completed(&admin, &student, &course_id, &None);
+}
+
+#[test]
+fn test_clear_enrollment_expiry_by_admin_leaves_other_state_unchanged() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CLEAR-EXP-004",
+        500_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CLEAR-EXP-005",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CLEAR-EXP-004");
+    let other_id = String::from_str(&env, "COURSE-CLEAR-EXP-005");
+
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
+    client.set_enrollment_expiry(&instructor, &other_id, &Some(77u32));
+
+    let token_client = token::Client::new(&env, &token_id);
+    let contract_balance_before = token_client.balance(&contract_id);
+    let instructor_balance_before = token_client.balance(&instructor);
+    let before = client.get_course(&course_id).unwrap();
+
+    // Admin may clear the expiry
+    client.set_enrollment_expiry(&admin, &course_id, &None);
+
+    let after = client.get_course(&course_id).unwrap();
+    assert_eq!(after.enrollment_expiry_ledgers, None);
+    assert_eq!(after.price, before.price);
+    assert_eq!(after.instructor, before.instructor);
+    assert_eq!(after.token, before.token);
+
+    // Other course and balances untouched
+    assert_eq!(
+        client
+            .get_course(&other_id)
+            .unwrap()
+            .enrollment_expiry_ledgers,
+        Some(77u32)
+    );
+    assert_eq!(token_client.balance(&contract_id), contract_balance_before);
+    assert_eq!(token_client.balance(&instructor), instructor_balance_before);
+}
+
+#[test]
+fn test_clear_enrollment_expiry_when_already_none_is_noop() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CLEAR-EXP-006",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CLEAR-EXP-006");
+
+    client.set_enrollment_expiry(&instructor, &course_id, &None);
+    assert_eq!(
+        client
+            .get_course(&course_id)
+            .unwrap()
+            .enrollment_expiry_ledgers,
+        None
+    );
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_clear_enrollment_expiry_rejects_unauthorized_caller() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-CLEAR-EXP-007",
+        500_000_000,
+    );
+    let course_id = String::from_str(&env, "COURSE-CLEAR-EXP-007");
+    client.set_enrollment_expiry(&instructor, &course_id, &Some(100u32));
+
+    let attacker = Address::generate(&env);
+    client.set_enrollment_expiry(&attacker, &course_id, &None);
+}
+
+#[test]
+#[should_panic(expected = "course not found")]
+fn test_clear_enrollment_expiry_panics_for_missing_course() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.set_enrollment_expiry(
+        &instructor,
+        &String::from_str(&env, "NO-SUCH-COURSE"),
+        &None,
+    );
 }
 
 // ============================================================
@@ -9067,6 +9581,94 @@ fn test_platform_counter_decrements_on_refund() {
     assert_eq!(client.get_total_active_enrollments(), 2);
 }
 
+// ----- Clearing the platform enrollment cap with None -----
+
+#[test]
+fn test_clear_platform_enrollment_cap_with_none() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    assert_eq!(client.get_platform_enrollment_cap(), None);
+
+    client.set_platform_enrollment_cap(&admin, &Some(5));
+    assert_eq!(client.get_platform_enrollment_cap(), Some(5));
+
+    client.set_platform_enrollment_cap(&admin, &None);
+    assert_eq!(client.get_platform_enrollment_cap(), None);
+
+    // Clearing again is idempotent
+    client.set_platform_enrollment_cap(&admin, &None);
+    assert_eq!(client.get_platform_enrollment_cap(), None);
+}
+
+#[test]
+fn test_clear_platform_enrollment_cap_allows_enrollment_past_old_cap() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.set_platform_enrollment_cap(&admin, &Some(1));
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-001",
+        100_000_000,
+    );
+
+    let student1 = Address::generate(&env);
+    let student2 = Address::generate(&env);
+    let student3 = Address::generate(&env);
+    for s in [&student1, &student2, &student3] {
+        token::StellarAssetClient::new(&env, &token_id).mint(s, &1_000_000_000);
+    }
+
+    client.enroll(&student1, &String::from_str(&env, "COURSE-001"));
+    assert_eq!(client.get_total_active_enrollments(), 1);
+
+    client.set_platform_enrollment_cap(&admin, &None);
+
+    // Counter is unchanged by clearing the cap
+    assert_eq!(client.get_total_active_enrollments(), 1);
+
+    let token_client = token::Client::new(&env, &token_id);
+    let balance_before = token_client.balance(&student1);
+
+    client.enroll(&student2, &String::from_str(&env, "COURSE-001"));
+    client.enroll(&student3, &String::from_str(&env, "COURSE-001"));
+    assert_eq!(client.get_total_active_enrollments(), 3);
+
+    // Unrelated balance of the earlier student is untouched
+    assert_eq!(token_client.balance(&student1), balance_before);
+}
+
+#[test]
+#[should_panic(expected = "unauthorized: set_platform_enrollment_cap - caller is not admin")]
+fn test_clear_platform_enrollment_cap_rejects_non_admin() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.set_platform_enrollment_cap(&admin, &Some(3));
+
+    let outsider = Address::generate(&env);
+    client.set_platform_enrollment_cap(&outsider, &None);
+}
+
+#[test]
+fn test_failed_clear_platform_enrollment_cap_keeps_cap() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    client.set_platform_enrollment_cap(&admin, &Some(3));
+
+    let outsider = Address::generate(&env);
+    let res = client.try_set_platform_enrollment_cap(&outsider, &None);
+    assert!(res.is_err());
+    assert_eq!(client.get_platform_enrollment_cap(), Some(3));
+}
+
 /// Stress the global counter with many sequential enrollments across many
 /// courses, then exercise both decrement paths (completion and refund). The
 /// final value is compared against an independently computed expectation and
@@ -9619,6 +10221,386 @@ fn test_enroll_blocked_when_prerequisite_certificate_revoked() {
 
     // The prerequisite's certificate has been revoked — enrollment must still be blocked.
     client.enroll(&student, &course_b);
+}
+
+#[test]
+#[should_panic(expected = "prerequisite course not completed")]
+fn test_enroll_blocked_when_only_some_prerequisites_completed() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    for id in ["COURSE-PREREQ-A", "COURSE-PREREQ-B", "COURSE-PREREQ-C"] {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+    }
+
+    let course_a = String::from_str(&env, "COURSE-PREREQ-A");
+    let course_b = String::from_str(&env, "COURSE-PREREQ-B");
+    let course_c = String::from_str(&env, "COURSE-PREREQ-C");
+
+    let mut prereqs = soroban_sdk::Vec::new(&env);
+    prereqs.push_back(course_a.clone());
+    prereqs.push_back(course_b.clone());
+    client.set_prerequisite_courses(&instructor, &course_c, &prereqs);
+
+    // Satisfy only the first of the two prerequisites.
+    client.enroll(&student, &course_a);
+    client.mark_completed(
+        &admin,
+        &student,
+        &course_a,
+        &Some(String::from_str(&env, "evidence")),
+    );
+    client.issue_certificate(
+        &admin,
+        &student,
+        &course_a,
+        &String::from_str(&env, "CERT-PREREQ-A"),
+        &String::from_str(&env, "Course A"),
+        &get_enrollment_ref(&env, &client, &student, "COURSE-PREREQ-A"),
+        &None,
+        &None,
+    );
+
+    client.enroll(&student, &course_c);
+}
+
+#[test]
+fn test_clearing_prerequisites_allows_enrollment_and_leaves_other_courses_unchanged() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    for id in ["COURSE-PREREQ-A", "COURSE-PREREQ-B", "COURSE-PREREQ-C"] {
+        register_and_approve_course(&env, &client, &token_id, &admin, &instructor, id, 100_000_000);
+    }
+
+    let course_a = String::from_str(&env, "COURSE-PREREQ-A");
+    let course_b = String::from_str(&env, "COURSE-PREREQ-B");
+    let course_c = String::from_str(&env, "COURSE-PREREQ-C");
+
+    let mut prereqs = soroban_sdk::Vec::new(&env);
+    prereqs.push_back(course_a.clone());
+    client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
+    client.set_prerequisite_courses(&instructor, &course_c, &prereqs);
+
+    // Admin clears course B's prerequisites with an empty list.
+    client.set_prerequisite_courses(&admin, &course_b, &soroban_sdk::Vec::new(&env));
+
+    assert_eq!(
+        client
+            .get_course(&course_b)
+            .unwrap()
+            .prerequisite_course_ids
+            .len(),
+        0
+    );
+    // Other courses' prerequisites are untouched.
+    assert_eq!(
+        client
+            .get_course(&course_c)
+            .unwrap()
+            .prerequisite_course_ids
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .get_course(&course_a)
+            .unwrap()
+            .prerequisite_course_ids
+            .len(),
+        0
+    );
+
+    // Enrollment into B now succeeds without completing A; C is still gated.
+    let token = token::Client::new(&env, &token_id);
+    let balance_before = token.balance(&student);
+    client.enroll(&student, &course_b);
+    assert!(client.is_enrolled(&student, &course_b));
+    assert!(!client.is_enrolled(&student, &course_a));
+    assert!(!client.is_enrolled(&student, &course_c));
+    assert!(token.balance(&student) < balance_before);
+}
+
+/// Enroll `student` in `course_id`, mark it completed and issue a certificate.
+fn complete_and_certify_prereq(
+    env: &Env,
+    client: &SorobanLardContractClient,
+    admin: &Address,
+    student: &Address,
+    course_id: &str,
+    cert_id: &str,
+) {
+    client.enroll(student, &String::from_str(env, course_id));
+    client.mark_completed(
+        admin,
+        student,
+        &String::from_str(env, course_id),
+        &Some(String::from_str(env, "evidence")),
+    );
+    client.issue_certificate(
+        admin,
+        student,
+        &String::from_str(env, course_id),
+        &String::from_str(env, cert_id),
+        &String::from_str(env, "Course"),
+        &get_enrollment_ref(env, client, student, course_id),
+        &None,
+        &None,
+    );
+}
+
+#[test]
+fn test_enroll_succeeds_only_when_all_multiple_prerequisites_certified() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-C",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-B",
+        100_000_000,
+    );
+
+    let course_b = String::from_str(&env, "COURSE-MULTI-PREREQ-B");
+    let mut prereqs = soroban_sdk::Vec::new(&env);
+    prereqs.push_back(String::from_str(&env, "COURSE-MULTI-PREREQ-A"));
+    prereqs.push_back(String::from_str(&env, "COURSE-MULTI-PREREQ-C"));
+    client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
+
+    complete_and_certify_prereq(
+        &env,
+        &client,
+        &admin,
+        &student,
+        "COURSE-MULTI-PREREQ-A",
+        "CERT-MULTI-A",
+    );
+    complete_and_certify_prereq(
+        &env,
+        &client,
+        &admin,
+        &student,
+        "COURSE-MULTI-PREREQ-C",
+        "CERT-MULTI-C",
+    );
+
+    client.enroll(&student, &course_b);
+    assert!(client.is_enrolled(&student, &course_b));
+}
+
+#[test]
+fn test_enroll_blocked_when_later_multiple_prerequisite_missing_and_state_unchanged() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-C",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-B",
+        100_000_000,
+    );
+
+    let course_b = String::from_str(&env, "COURSE-MULTI-PREREQ-B");
+    let mut prereqs = soroban_sdk::Vec::new(&env);
+    prereqs.push_back(String::from_str(&env, "COURSE-MULTI-PREREQ-A"));
+    prereqs.push_back(String::from_str(&env, "COURSE-MULTI-PREREQ-C"));
+    client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
+
+    // Only the first prerequisite is certified; the second is never taken.
+    complete_and_certify_prereq(
+        &env,
+        &client,
+        &admin,
+        &student,
+        "COURSE-MULTI-PREREQ-A",
+        "CERT-MULTI-A",
+    );
+    let balance_before = token_client.balance(&student);
+
+    let res = client.try_enroll(&student, &course_b);
+    assert!(res.is_err(), "enroll must fail when any prerequisite is missing");
+
+    // Rejected enrollment must not change the student's enrollments or balance.
+    assert!(!client.is_enrolled(&student, &course_b));
+    assert_eq!(token_client.balance(&student), balance_before);
+    assert!(client.is_enrolled(
+        &student,
+        &String::from_str(&env, "COURSE-MULTI-PREREQ-A")
+    ));
+}
+
+#[test]
+fn test_enroll_blocked_when_earlier_multiple_prerequisite_missing() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-C",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-MULTI-PREREQ-B",
+        100_000_000,
+    );
+
+    let course_b = String::from_str(&env, "COURSE-MULTI-PREREQ-B");
+    let mut prereqs = soroban_sdk::Vec::new(&env);
+    prereqs.push_back(String::from_str(&env, "COURSE-MULTI-PREREQ-A"));
+    prereqs.push_back(String::from_str(&env, "COURSE-MULTI-PREREQ-C"));
+    client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
+
+    // Only the second prerequisite is certified; the first is never taken.
+    complete_and_certify_prereq(
+        &env,
+        &client,
+        &admin,
+        &student,
+        "COURSE-MULTI-PREREQ-C",
+        "CERT-MULTI-C",
+    );
+    let balance_before = token_client.balance(&student);
+
+    let res = client.try_enroll(&student, &course_b);
+    assert!(res.is_err(), "enroll must fail when the first prerequisite is missing");
+
+    assert!(!client.is_enrolled(&student, &course_b));
+    assert_eq!(token_client.balance(&student), balance_before);
+}
+
+#[test]
+fn test_enroll_blocked_when_prerequisite_certificate_belongs_to_other_student() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let certified_student = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&certified_student, &100_000_000_000);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PREREQ-A",
+        100_000_000,
+    );
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "COURSE-PREREQ-B",
+        100_000_000,
+    );
+
+    let course_b = String::from_str(&env, "COURSE-PREREQ-B");
+    let mut prereqs = soroban_sdk::Vec::new(&env);
+    prereqs.push_back(String::from_str(&env, "COURSE-PREREQ-A"));
+    client.set_prerequisite_courses(&instructor, &course_b, &prereqs);
+
+    // Another student holds the certificate; `student` has no completion of their own.
+    complete_and_certify_prereq(
+        &env,
+        &client,
+        &admin,
+        &certified_student,
+        "COURSE-PREREQ-A",
+        "CERT-OTHER-STUDENT-A",
+    );
+    let balance_before = token_client.balance(&student);
+
+    let res = client.try_enroll(&student, &course_b);
+    assert!(res.is_err(), "another student's certificate must not satisfy the prerequisite");
+
+    // The other student's record and balance are untouched by the rejected attempt.
+    assert!(!client.is_enrolled(&student, &course_b));
+    assert_eq!(token_client.balance(&student), balance_before);
+    assert!(client.is_enrolled(
+        &certified_student,
+        &String::from_str(&env, "COURSE-PREREQ-A")
+    ));
 }
 
 #[test]
@@ -12871,6 +13853,111 @@ fn test_update_default_fee_rejects_101_above_boundary() {
     let client = SorobanLardContractClient::new(&env, &contract_id);
 
     client.update_default_fee(&admin, &101u32);
+}
+
+// ============================================================
+// ISSUE #454 — update_default_fee retroactivity boundaries
+// ============================================================
+
+#[test]
+fn test_update_default_fee_is_not_retroactive_for_existing_enrollments() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let price: i128 = 1_000_000_000;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "RETRO-454",
+        price,
+    );
+
+    let student_before = Address::generate(&env);
+    let student_after = Address::generate(&env);
+    let bystander = Address::generate(&env);
+    let minted: i128 = 100_000_000_000;
+    token::StellarAssetClient::new(&env, &token_id).mint(&student_before, &minted);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student_after, &minted);
+    token::StellarAssetClient::new(&env, &token_id).mint(&bystander, &minted);
+
+    // Enrollment made under the initial 20% fee.
+    client.enroll(&student_before, &String::from_str(&env, "RETRO-454"));
+    let fee_old = price * 20 / 100;
+    assert_eq!(token_client.balance(&treasury), fee_old);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_id),
+        price - fee_old
+    );
+
+    // Fee change must not touch the prior enrollment's recorded amounts or
+    // any unrelated balances.
+    client.update_default_fee(&admin, &35u32);
+    assert_eq!(client.get_platform_fee(&admin), 35);
+    assert_eq!(token_client.balance(&treasury), fee_old);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_id),
+        price - fee_old
+    );
+    assert_eq!(token_client.balance(&student_before), minted - price);
+    assert_eq!(token_client.balance(&bystander), minted);
+
+    // Only the enrollment made after the update uses the new fee.
+    env.ledger().with_mut(|l| {
+        l.sequence_number += 1;
+    });
+    client.enroll(&student_after, &String::from_str(&env, "RETRO-454"));
+    let fee_new = price * 35 / 100;
+    assert_eq!(token_client.balance(&treasury), fee_old + fee_new);
+    assert_eq!(
+        client.get_instructor_earnings(&instructor, &token_id),
+        (price - fee_old) + (price - fee_new)
+    );
+    assert_eq!(token_client.balance(&student_after), minted - price);
+    assert_eq!(token_client.balance(&bystander), minted);
+}
+
+#[test]
+fn test_update_default_fee_zero_boundary_applies_to_new_enrollments() {
+    let (env, contract_id, token_id, admin, _sec_admin, treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let token_client = token::Client::new(&env, &token_id);
+
+    let price: i128 = 1_000_000_000;
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &instructor,
+        "RETRO-ZERO",
+        price,
+    );
+
+    // 0% boundary: the platform takes nothing, instructor gets the full price.
+    client.update_default_fee(&admin, &0u32);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &price);
+    client.enroll(&student, &String::from_str(&env, "RETRO-ZERO"));
+    assert_eq!(token_client.balance(&treasury), 0);
+    assert_eq!(client.get_instructor_earnings(&instructor, &token_id), price);
+}
+
+#[test]
+fn test_update_default_fee_rejected_calls_leave_fee_unchanged() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, _instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let outsider = Address::generate(&env);
+
+    // Non-admin caller, out-of-range value, and same-value update all fail.
+    assert!(client.try_update_default_fee(&outsider, &30u32).is_err());
+    assert!(client.try_update_default_fee(&admin, &101u32).is_err());
+    assert!(client.try_update_default_fee(&admin, &20u32).is_err());
+
+    assert_eq!(client.get_platform_fee(&admin), 20);
 }
 
 // ============================================================
@@ -17416,9 +18503,13 @@ fn test_batch_enroll_rejects_when_one_course_at_capacity() {
 
 mod issues_378_381;
 
+mod platform_pause;
+
 mod issues_374_377;
 
 mod issues_350_353;
+
+mod issues_489;
 
 #[test]
 fn test_get_platform_fee_admin_can_read() {
@@ -19485,6 +20576,103 @@ fn test_unfreeze_instructor_allows_registering_courses_again() {
     assert!(client
         .get_course(&String::from_str(&env, "UNFROZEN-ALLOWED-COURSE"))
         .is_some());
+}
+#[test]
+#[should_panic(expected = "unauthorized: freeze_instructor - caller is not admin")]
+fn test_freeze_instructor_rejects_non_admin() {
+    let (env, contract_id, _token_id, _admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let outsider = Address::generate(&env);
+    client.freeze_instructor(&outsider, &instructor);
+}
+#[test]
+fn test_unfreeze_instructor_rejects_non_admin_and_keeps_frozen() {
+    let (env, contract_id, _token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let outsider = Address::generate(&env);
+    client.freeze_instructor(&admin, &instructor);
+    assert!(client
+        .try_unfreeze_instructor(&outsider, &instructor)
+        .is_err());
+    // The instructor themselves cannot lift their own freeze either.
+    assert!(client
+        .try_unfreeze_instructor(&instructor, &instructor)
+        .is_err());
+    assert!(client.is_instructor_frozen(&instructor));
+}
+#[test]
+fn test_freeze_instructor_only_pauses_active_courses_and_leaves_others_untouched() {
+    let (env, contract_id, token_id, admin, _sec_admin, _treasury, instructor) = setup();
+    let client = SorobanLardContractClient::new(&env, &contract_id);
+    let other_instructor = Address::generate(&env);
+    let student = Address::generate(&env);
+    token::StellarAssetClient::new(&env, &token_id).mint(&student, &100_000_000_000);
+    for id in ["FRZ-ACTIVE", "FRZ-ALREADY-PAUSED"] {
+        register_and_approve_course(
+            &env,
+            &client,
+            &token_id,
+            &admin,
+            &instructor,
+            id,
+            100_000_000,
+        );
+    }
+    register_and_approve_course(
+        &env,
+        &client,
+        &token_id,
+        &admin,
+        &other_instructor,
+        "FRZ-OTHER",
+        100_000_000,
+    );
+    client.pause_course(&instructor, &String::from_str(&env, "FRZ-ALREADY-PAUSED"));
+    client.enroll(&student, &String::from_str(&env, "FRZ-ACTIVE"));
+
+    let token_client = token::Client::new(&env, &token_id);
+    let student_balance = token_client.balance(&student);
+    let contract_balance = token_client.balance(&contract_id);
+    let other_before = client
+        .get_course(&String::from_str(&env, "FRZ-OTHER"))
+        .unwrap();
+
+    client.freeze_instructor(&admin, &instructor);
+
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "FRZ-ACTIVE"))
+            .unwrap()
+            .status,
+        CourseStatus::Paused
+    );
+    assert_eq!(
+        client
+            .get_course(&String::from_str(&env, "FRZ-ALREADY-PAUSED"))
+            .unwrap()
+            .status,
+        CourseStatus::Paused
+    );
+    // Another instructor's course and all balances are unaffected.
+    let other_after = client
+        .get_course(&String::from_str(&env, "FRZ-OTHER"))
+        .unwrap();
+    assert_eq!(other_after.status, CourseStatus::Active);
+    assert_eq!(
+        other_after.last_updated_ledger,
+        other_before.last_updated_ledger
+    );
+    assert!(!client.is_instructor_frozen(&other_instructor));
+    assert_eq!(token_client.balance(&student), student_balance);
+    assert_eq!(token_client.balance(&contract_id), contract_balance);
+
+    // Repeated freeze/unfreeze is idempotent and does not panic.
+    client.freeze_instructor(&admin, &instructor);
+    client.unfreeze_instructor(&admin, &instructor);
+    client.unfreeze_instructor(&admin, &instructor);
+    assert!(!client.is_instructor_frozen(&instructor));
+    assert_eq!(token_client.balance(&student), student_balance);
+    assert_eq!(token_client.balance(&contract_id), contract_balance);
 }
 // ============================================================
 // ISSUE #312 — block_student / unblock_student
